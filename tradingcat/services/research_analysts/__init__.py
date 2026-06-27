@@ -1,3 +1,8 @@
-from tradingcat.services.research_analysts.service import AnalystOutput, ResearchAnalystService
+from tradingcat.services.research_analysts.service import (
+    AnalystOutput,
+    ResearchAnalystService,
+    SourceBoundClaim,
+    SourceBoundValidationError,
+)
 
-__all__ = ["AnalystOutput", "ResearchAnalystService"]
+__all__ = ["AnalystOutput", "ResearchAnalystService", "SourceBoundClaim", "SourceBoundValidationError"]
