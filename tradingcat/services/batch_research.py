@@ -43,6 +43,7 @@ class BatchResearchService:
         news: list[NewsItem | dict[str, Any]] | None = None,
         limit: int = 10,
         report_path: Path | None = None,
+        source_bound: bool = False,
     ) -> BatchResearchResult:
         candidates = self._screener.screen(
             instruments,
@@ -51,15 +52,23 @@ class BatchResearchService:
             news=news,
             limit=limit,
         )
+        normalized_news = [_coerce_news(item) for item in (news or [])]
+        normalized_news = [item for item in normalized_news if item is not None]
+        source_refs = _source_bound_refs(candidates[:limit], normalized_news)
         payload = {
             "candidate_count": len(candidates),
             "top_candidates": [candidate.as_dict() for candidate in candidates[:limit]],
-            "news_count": len(news or []),
-            "sources": ["universe_screener", "news_filter", "technical_features"],
+            "news_count": len(normalized_news),
+            "sources": source_refs,
         }
-        analyst_output = self._analyst.analyze("batch_research", payload, source_refs=["batch_research"])
-        normalized_news = [_coerce_news(item) for item in (news or [])]
-        normalized_news = [item for item in normalized_news if item is not None]
+        if source_bound:
+            analyst_output = self._analyst.analyze_source_bound(
+                "batch_research",
+                payload,
+                source_refs=source_refs,
+            )
+        else:
+            analyst_output = self._analyst.analyze("batch_research", payload, source_refs=["batch_research"])
         if report_path is not None:
             written = self._exporter.export_markdown(
                 report_path,
@@ -76,6 +85,17 @@ class BatchResearchService:
             news_items=normalized_news,
         )
         return BatchResearchResult(candidates=candidates, analyst_outputs=[analyst_output], report_markdown=markdown)
+
+
+def _source_bound_refs(candidates: list[UniverseCandidate], news_items: list[NewsItem]) -> list[str]:
+    refs = ["batch_research"]
+    for candidate in candidates:
+        symbol = candidate.instrument.symbol
+        refs.extend([f"candidate:{symbol}", f"technical:{symbol}", f"fundamentals:{symbol}"])
+    for idx, item in enumerate(news_items):
+        source = str(item.source).strip().replace(" ", "_") or "unknown"
+        refs.append(f"news:{source}:{idx}")
+    return list(dict.fromkeys(refs))
 
 
 def _coerce_news(raw: NewsItem | dict[str, Any]) -> NewsItem | None:
