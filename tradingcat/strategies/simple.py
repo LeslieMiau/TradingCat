@@ -6,8 +6,9 @@ from datetime import date, datetime, timedelta
 from statistics import mean
 from typing import TYPE_CHECKING
 
-from tradingcat.domain.models import AssetClass, OrderSide, Signal
+from tradingcat.domain.models import AssetClass, Bar, OrderSide, Signal
 from tradingcat.strategies.base import Strategy
+from tradingcat.strategies.exits import MomentumExitPolicy
 from tradingcat.strategies.fallbacks import (
     fallback_equity_momentum_signals,
     fallback_etf_rotation_signals,
@@ -31,17 +32,17 @@ STRATEGY_METADATA = {
     "strategy_a_etf_rotation": {
         "name": "ETF 轮动",
         "thesis": "在宽基 ETF 中做中周期动量轮动，并用趋势过滤降低切换噪音。",
-        "focus_instruments": ["SPY", "QQQ", "0700", "510300"],
-        "focus_markets": ["US", "HK", "CN"],
+        "focus_instruments": ["SPY", "QQQ", "510300"],
+        "focus_markets": ["US", "CN"],
         "indicators": ["3/6/12 月动量", "200 日趋势", "相对强弱排名"],
         "cadence": "monthly",
     },
     "strategy_b_equity_momentum": {
         "name": "股票动量",
-        "thesis": "选择高流动性强趋势个股，控制单票权重并避开财报黑窗。",
-        "focus_instruments": ["0700"],
-        "focus_markets": ["HK"],
-        "indicators": ["价格动量", "流动性过滤", "财报黑窗过滤"],
+        "thesis": "从股票池中选择趋势较强的个股，限制单票权重，季初首周及无合格候选时保留现金。",
+        "focus_instruments": ["0700", "300308", "AAPL"],
+        "focus_markets": ["HK", "CN", "US"],
+        "indicators": ["价格动量", "流动性排序", "季初黑窗", "收盘止损与移动止盈（研究）"],
         "cadence": "weekly",
     },
     "strategy_c_option_overlay": {
@@ -120,6 +121,24 @@ def _closes(bars) -> list[float]:
     return [float(bar.close) for bar in _sorted_bars(bars)]
 
 
+def _daily_history(history: dict[str, list[Bar]], start: date, end: date) -> dict[str, list[Bar]]:
+    """Keep a single valid close per session. Never mix demo bars into an observed universe."""
+    daily = {}
+    for symbol, bars in history.items():
+        valid = {
+            bar.timestamp.date(): bar for bar in _sorted_bars(bars)
+            if start <= bar.timestamp.date() <= end and math.isfinite(bar.close) and bar.close > 0
+            and bar.quality not in {"degraded", "fallback"}
+        }
+        daily[symbol] = list(valid.values())
+    if any(b.quality != "synthetic" for bars in daily.values() for b in bars):
+        daily = {s: [b for b in bars if b.quality != "synthetic"] for s, bars in daily.items()}
+    return {
+        s: bars for s, bars in daily.items()
+        if bars and (end - bars[-1].timestamp.date()).days <= 14
+    }
+
+
 def _latest_close(closes: list[float]) -> float | None:
     return round(closes[-1], 4) if closes else None
 
@@ -192,6 +211,9 @@ def _window_drawdown(closes: list[float], window: int = 20) -> float | None:
 
 class EtfRotationStrategy(Strategy):
     strategy_id = "strategy_a_etf_rotation"
+    # Leave room for weekends and exchange holidays around the 260 daily closes.
+    HISTORY_DAYS = 420
+    MIN_SESSIONS = 260
 
     def __init__(self, market_data: "MarketDataService" | None = None) -> None:
         self._market_data = market_data
@@ -203,11 +225,14 @@ class EtfRotationStrategy(Strategy):
         if self._market_data is None:
             return self._fallback_signals(as_of)
         candidates = self._market_data.research_universe(asset_classes=[AssetClass.ETF.value])
-        history = self._market_data.ensure_history([instrument.symbol for instrument in candidates], as_of - timedelta(days=360), as_of)
+        start = as_of - timedelta(days=self.HISTORY_DAYS)
+        symbols = [instrument.symbol for instrument in candidates if not instrument.suspended]
+        bars = self._market_data.ensure_history(symbols, start, as_of, min_sessions=self.MIN_SESSIONS)
+        history = _daily_history(bars, start, as_of)
         ranked = []
         for instrument in candidates:
-            closes = _closes(history.get(instrument.symbol, []))
-            if len(closes) < 260:
+            closes = [float(bar.close) for bar in history.get(instrument.symbol, [])]
+            if len(closes) < self.MIN_SESSIONS:
                 continue
             close = _latest_close(closes)
             sma_200 = _sma(closes, 200)
@@ -233,8 +258,6 @@ class EtfRotationStrategy(Strategy):
             )
         ranked.sort(key=lambda item: (not item[2], -item[1], -float(item[0].avg_daily_dollar_volume_m or 0.0), item[0].symbol))
         selected = ranked[:3]
-        if not selected:
-            return self._fallback_signals(as_of)
         weights = [0.18, 0.15, 0.12]
         signals: list[Signal] = []
         for index, (instrument, score, trend_positive, close, previous_close, sma_200, momentum_63d, momentum_126d, momentum_252d) in enumerate(selected):
@@ -271,6 +294,7 @@ class EtfRotationStrategy(Strategy):
 
 class EquityMomentumStrategy(Strategy):
     strategy_id = "strategy_b_equity_momentum"
+    exit_policy = MomentumExitPolicy()
 
     def __init__(self, market_data: "MarketDataService" | None = None) -> None:
         self._market_data = market_data
@@ -281,25 +305,29 @@ class EquityMomentumStrategy(Strategy):
     def generate_signals(self, as_of: date) -> list[Signal]:
         if self._market_data is None:
             return self._fallback_signals(as_of)
+        if as_of.month in {1, 4, 7, 10} and as_of.day <= 7:
+            return []
         candidates = self._market_data.research_universe(asset_classes=[AssetClass.STOCK.value], markets=["HK", "CN", "US"])
-        history = self._market_data.ensure_history([instrument.symbol for instrument in candidates], as_of - timedelta(days=220), as_of)
+        symbols = [instrument.symbol for instrument in candidates if not instrument.suspended]
+        start = as_of - timedelta(days=220)
+        history = _daily_history(self._market_data.ensure_history(symbols, start, as_of, min_sessions=70), start, as_of)
         ranked = []
-        blackout_active = as_of.month in {1, 4, 7, 10} and as_of.day <= 7
         for instrument in candidates:
-            closes = _closes(history.get(instrument.symbol, []))
+            bars = history.get(instrument.symbol, [])
+            closes = [float(bar.close) for bar in bars]
             if len(closes) < 70:
                 continue
             close = _latest_close(closes)
             sma_20 = _sma(closes, 20)
             sma_50 = _sma(closes, 50)
             momentum_63d = _momentum(closes, 63)
-            avg_volume_20d = _average_volume(history.get(instrument.symbol, []), 20)
-            avg_dollar_volume_20d = _average_dollar_volume(history.get(instrument.symbol, []), 20)
             if close is None or sma_20 is None or sma_50 is None or momentum_63d is None:
                 continue
             trend_ok = close >= sma_20 >= sma_50
-            if not trend_ok or blackout_active:
+            if not trend_ok:
                 continue
+            avg_volume_20d = _average_volume(bars, 20)
+            avg_dollar_volume_20d = _average_dollar_volume(bars, 20)
             liquidity_score = _liquidity_score(avg_dollar_volume_20d, instrument.avg_daily_dollar_volume_m)
             ranked.append(
                 (
@@ -316,7 +344,7 @@ class EquityMomentumStrategy(Strategy):
             )
         ranked.sort(key=lambda item: (-item[1], -item[7], item[0].symbol))
         if not ranked:
-            return self._fallback_signals(as_of)
+            return []
         instrument, momentum_63d, close, previous_close, sma_20, sma_50, avg_volume_20d, avg_dollar_volume_20d, _ = ranked[0]
         return [
             Signal(
@@ -328,6 +356,7 @@ class EquityMomentumStrategy(Strategy):
                 reason=f"{instrument.symbol} passed trend, liquidity, and blackout filters with strong 63-day momentum.",
                 metadata={
                     "signal_source": "historical_equity_momentum",
+                    "exit_policy": self.exit_policy.metadata(),
                     "current_price": close,
                     "previous_close": previous_close,
                     "indicator_snapshot": {
@@ -337,7 +366,7 @@ class EquityMomentumStrategy(Strategy):
                         "momentum_63d": momentum_63d,
                         "avg_volume_20d": avg_volume_20d,
                         "avg_dollar_volume_20d": avg_dollar_volume_20d,
-                        "blackout_active": blackout_active,
+                        "blackout_active": False,
                         "trend_ok": True,
                     },
                 },

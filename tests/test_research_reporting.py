@@ -13,10 +13,20 @@ from tradingcat.strategies.simple import DefensiveTrendStrategy, EquityMomentumS
 
 
 def test_research_report_applies_walk_forward_thresholds(tmp_path):
+    from tradingcat.domain.models import FxRate
+
+    # The readiness gate checks both catalog currencies. Seed recorded Yahoo
+    # Finance closes (CNY=X, HKDCNY=X) so the static adapter needn't invent FX.
+    history = HistoricalMarketDataRepository(tmp_path)
+    history.save_fx_rates([
+        FxRate(base_currency="CNY", quote_currency=currency, date=day, rate=rate, source="yfinance", quality="real")
+        for day, usd, hkd in [(date(2026, 2, 27), 6.8409, 0.874441), (date(2026, 3, 6), 6.897, 0.882048)]
+        for currency, rate in [("USD", usd), ("HKD", hkd)]
+    ])
     market_data = MarketDataService(
         adapter=StaticMarketDataAdapter(),
         instruments=InstrumentCatalogRepository(tmp_path),
-        history=HistoricalMarketDataRepository(tmp_path),
+        history=history,
     )
     service = ResearchService(
         BacktestExperimentRepository(tmp_path),

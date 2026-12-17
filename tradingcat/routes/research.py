@@ -4,10 +4,11 @@ from datetime import date
 
 from fastapi import APIRouter, Request, Query
 
-from tradingcat.api.schemas import AssetCorrelationPayload, ResearchNewsSummaryPayload
+from tradingcat.api.schemas import AssetCorrelationPayload, MomentumExitReviewPayload, ResearchNewsSummaryPayload
 from tradingcat.api.view_models import MarketAwarenessResponse, ResearchReportResponse, ResearchScorecardResponse, StrategyDetailResponse
 from tradingcat.domain.models import Market
 from tradingcat.routes.common import get_app_state
+from tradingcat.strategies.exits import review_momentum_exit
 
 
 router = APIRouter(prefix="/research")
@@ -26,6 +27,12 @@ def macro_calendar_events(request: Request, days: int = 7):
 @router.post("/correlation")
 async def asset_correlation(request: Request, payload: AssetCorrelationPayload):
     return await get_app_state(request).research_facade.asset_correlation(payload.symbols, payload.days)
+
+
+@router.post("/momentum/exit-review")
+def momentum_exit_review(payload: MomentumExitReviewPayload) -> dict[str, object]:
+    """Research only. Return the first trigger_day (1-based) or null. No orders are created."""
+    return review_momentum_exit(payload.entry, payload.closes)
 
 
 @router.post("/backtests/run")

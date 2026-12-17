@@ -13,6 +13,7 @@ from tradingcat.repositories.market_data import HistoricalMarketDataRepository, 
 
 
 logger = logging.getLogger(__name__)
+MOMENTUM_EXPANSION_TAG = "momentum_expansion"
 
 
 class MarketDataService:
@@ -126,12 +127,20 @@ class MarketDataService:
             liquid_only=True,
             minimum_liquidity_bucket=minimum_liquidity_bucket,
         )
-        custom_instruments = [
-            instrument
-            for instrument in instruments
-            if self._key(instrument) not in self._BOOTSTRAP_SAMPLE_KEYS
-        ]
-        return custom_instruments or instruments
+        selected, _ = self.select_research_instruments(instruments)
+        return selected
+
+    @classmethod
+    def select_research_instruments(cls, eligible: list[Instrument]) -> tuple[list[Instrument], bool]:
+        """Return the eligible universe and whether it includes persisted additions.
+
+        Explicit custom entries replace the bootstrap universe. An expansion
+        extends whichever universe was already in use after eligibility filters.
+        """
+        additions = [item for item in eligible if cls._key(item) not in cls._BOOTSTRAP_SAMPLE_KEYS]
+        if any(MOMENTUM_EXPANSION_TAG not in item.tags for item in additions):
+            return additions, True
+        return eligible, bool(additions)
 
     def diagnostic_targets(self, symbols: list[str] | None = None) -> list[Instrument]:
         explicit_targets = [instrument for instrument in self.list_instruments() if not symbols or instrument.symbol in symbols]
@@ -745,7 +754,25 @@ class MarketDataService:
             "end": end,
         }
 
-    def ensure_history(self, symbols: list[str], start: date, end: date) -> dict[str, list[Bar]]:
+    def ensure_history(
+        self, symbols: list[str], start: date, end: date, *, min_sessions: int = 0
+    ) -> dict[str, list[Bar]]:
+        if min_sessions < 0:
+            raise ValueError("min_sessions cannot be negative")
+        if min_sessions:
+            local_only = self._local_history_only_depth > 0
+            history = self._load_history(
+                symbols, start, end, persist=not local_only, fetch_missing=False, min_sessions=min_sessions
+            )
+            if isinstance(self._adapter, StaticMarketDataAdapter):
+                if local_only and not history:
+                    return self._synthetic_history_snapshot(symbols, start, end)
+                return history
+            # A previous diagnostic run may have persisted synthetic prices.
+            return {
+                symbol: valid for symbol, bars in history.items()
+                if (valid := [bar for bar in bars if not self._is_degraded_bar(bar)])
+            }
         if self._local_history_only_depth > 0:
             snapshot = self.local_history_snapshot(symbols, start, end)
             missing_symbols = [symbol for symbol in symbols if symbol not in snapshot]
@@ -781,6 +808,7 @@ class MarketDataService:
         *,
         persist: bool,
         fetch_missing: bool,
+        min_sessions: int = 0,
     ) -> dict[str, list[Bar]]:
         targets = [self._resolve_instrument(symbol) for symbol in symbols if self._resolve_instrument(symbol, strict=False) is not None]
         loaded: dict[str, list[Bar]] = {}
@@ -788,7 +816,22 @@ class MarketDataService:
 
         for instrument in targets:
             bars = self._history.load_bars(instrument, start, end)
-            if not bars or self._history_too_sparse_for_window(bars, start, end):
+            if min_sessions and not (persist or fetch_missing):
+                # Strategies apply their own minimum and freshness checks in read-only mode.
+                needs_refresh = not bars
+            elif min_sessions:
+                sessions = {
+                    bar.timestamp.date() for bar in bars
+                    if bar.close > 0 and math.isfinite(bar.close) and not self._is_degraded_bar(bar)
+                }
+                if isinstance(self._adapter, StaticMarketDataAdapter):
+                    # A diagnostic adapter cannot repair missing real sessions.
+                    needs_refresh = not sessions and len(bars) < min_sessions
+                else:
+                    needs_refresh = len(sessions) < min_sessions or (end - max(sessions)).days > 14
+            else:
+                needs_refresh = not bars or self._history_too_sparse_for_window(bars, start, end)
+            if needs_refresh:
                 missing_symbols.append(instrument.symbol)
             else:
                 loaded[instrument.symbol] = bars
@@ -853,7 +896,8 @@ class MarketDataService:
                 resolved.append(instrument)
         return resolved
 
-    def _key(self, instrument: Instrument) -> str:
+    @staticmethod
+    def _key(instrument: Instrument) -> str:
         return f"{instrument.market.value}:{instrument.symbol}"
 
     def _liquidity_rank(self, bucket: str) -> int:

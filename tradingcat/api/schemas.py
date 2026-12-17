@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, PositiveFloat
 
 
 class DecisionPayload(BaseModel):
@@ -80,6 +80,13 @@ class ResearchNewsItemPayload(BaseModel):
 
 class ResearchNewsSummaryPayload(BaseModel):
     items: list[ResearchNewsItemPayload]
+
+
+class MomentumExitReviewPayload(BaseModel):
+    model_config = ConfigDict(strict=True, allow_inf_nan=False, extra="forbid")
+
+    entry: PositiveFloat = Field(description="Initial entry price on the same adjusted basis as closes.")
+    closes: list[PositiveFloat] = Field(min_length=1, description="Daily closes from entry onward, oldest first.")
 
 
 class ManualFillImportPayload(BaseModel):

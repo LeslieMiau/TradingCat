@@ -5,7 +5,6 @@ import logging
 import math
 from statistics import mean
 
-from tradingcat.adapters.market import sample_instruments
 from tradingcat.config import AppConfig
 from tradingcat.domain.models import (
     AssetClass,
@@ -139,10 +138,6 @@ class MarketAwarenessService:
         self._fear_greed_tool = fear_greed_tool or FearGreedToolService()
         self._volume_price_tool = volume_price_tool or VolumePriceToolService()
         self._participation_decision = participation_decision or ParticipationDecisionService(config)
-        self._bootstrap_sample_keys = {
-            self._instrument_key(instrument)
-            for instrument in sample_instruments()
-        }
 
     def snapshot(self, as_of: date | None = None) -> MarketAwarenessSnapshot:
         evaluation_date = as_of or date.today()
@@ -284,18 +279,14 @@ class MarketAwarenessService:
 
     def breadth_universe(self, market: Market, *, limit: int | None = None) -> dict[str, object]:
         eligible = self._eligible_breadth_instruments(market)
-        custom_instruments = [
-            instrument
-            for instrument in eligible
-            if self._instrument_key(instrument) not in self._bootstrap_sample_keys
-        ]
-        selected = self._select_breadth_constituents(custom_instruments or eligible, limit=limit)
+        universe, has_additions = MarketDataService.select_research_instruments(eligible)
+        selected = self._select_breadth_constituents(universe, limit=limit)
         return {
             "market": market.value,
             "symbols": [instrument.symbol for instrument in selected],
             "instruments": selected,
-            "source": "persisted_catalog" if custom_instruments else "bootstrap_sample",
-            "fallback_used": not bool(custom_instruments),
+            "source": "persisted_catalog" if has_additions else "bootstrap_sample",
+            "fallback_used": not has_additions,
             "blockers": [] if selected else [f"No eligible breadth instruments available for {market.value}."],
         }
 
@@ -1491,10 +1482,6 @@ class MarketAwarenessService:
             ),
             "adapter_limitations": [],
         }
-
-    @staticmethod
-    def _instrument_key(instrument: Instrument) -> str:
-        return f"{instrument.market.value}:{instrument.symbol}"
 
     @staticmethod
     def _market_basket(market: Market, symbols: list[str]) -> dict[str, object]:

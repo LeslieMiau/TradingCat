@@ -8,7 +8,8 @@ from tradingcat.domain.models import AssetClass, Bar, FxRate, Instrument, Market
 class StaticMarketDataAdapter:
     def fetch_bars(self, instrument: Instrument, start: date, end: date) -> list[Bar]:
         total_days = (end - start).days
-        if total_days > 370:
+        # Keep the ETF rotation lookback at daily resolution for diagnostics.
+        if total_days > 420:
             return self._fetch_monthly_bars(instrument, start, end)
         current = start
         price = 100.0

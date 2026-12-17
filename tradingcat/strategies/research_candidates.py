@@ -8,6 +8,17 @@ from tradingcat.domain.models import Bar, OrderSide, Signal
 from tradingcat.strategies.base import Strategy
 
 
+def core_rotation_weights(ranked: list[str], eligible: set[str] | None = None) -> dict[str, float]:
+    """Research-only ETF weights. Unavailable allocations stay in cash."""
+    core = {"SPY": 0.20, "QQQ": 0.15}
+    weights = {symbol: weight for symbol, weight in core.items() if eligible is None or symbol in eligible}
+    for symbol in ranked:
+        if symbol not in core and (eligible is None or symbol in eligible):
+            weights[symbol] = 0.10
+            break
+    return weights
+
+
 @dataclass(frozen=True, slots=True)
 class TechnicalFeatureSnapshot:
     close: float
